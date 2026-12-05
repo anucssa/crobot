@@ -34,7 +34,7 @@ async function main(): Promise<void> {
   // Initialise the express app and attach the door server
   const expressApp = express();
   await attachDoorServer(expressApp);
-  await attachQuotesServer(expressApp);
+  const startQuoteRefresh = await attachQuotesServer(expressApp);
   await attachNocoDBWebhookListener(expressApp);
   await attatchNegativeRoles()
 
@@ -49,6 +49,7 @@ async function main(): Promise<void> {
 
   expressApp.listen(PORT, () => {
     console.log(`CROBot listening on ${PORT}`);
+    startQuoteRefresh();
   });
 
   console.log("Finished initialisation");
