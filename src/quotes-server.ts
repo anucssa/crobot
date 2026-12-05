@@ -1,8 +1,17 @@
 import type { Express } from "express";
-import { Collection, Message, MessageMentions } from "discord.js";
+import { Message, MessageMentions } from "discord.js";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  pageSize,
+  refreshQuoteCache,
+  type QuoteCache,
+  type QuoteRecord,
+} from "./quote-history";
 import { Quote } from "./commands/quote";
 
-const quotes: Collection<string, Quote> = new Collection();
+const quoteChannelId = "1169166790094491678";
 
 export function replaceMentionsWithNames(
   message: string,
@@ -12,9 +21,9 @@ export function replaceMentionsWithNames(
     message = message.replaceAll(
       new RegExp(`<@!?${id}>`, "g"),
       "@" +
-      (mentions.members.find((m) => m.user.id === user.id)?.displayName ??
-        user.displayName ??
-        user.username),
+        (mentions.members.find((m) => m.user.id === user.id)?.displayName ??
+          user.displayName ??
+          user.username),
     );
   }
   return message;
@@ -77,64 +86,93 @@ export function convertMessageToQuote(
   }
 }
 
-export async function refreshQuotes() {
-  console.log("Refreshing quotes");
-  const quotesChannel = await globalThis.cssaGuild.channels.fetch(
-    "1169166790094491678",
-  );
-  if (quotesChannel === null) {
-    throw new Error("Quotes channel is null");
-  } else if (!quotesChannel.isTextBased()) {
-    throw new Error("Quotes channel is not text based");
-  }
-  // Start fetching recent top-level messages
-  let hitCachedMessage = false;
-  let messages = await quotesChannel.messages.fetch({
-    limit: 100,
-  });
-  while (!hitCachedMessage && messages.size > 0) {
-    messages.sort((a, b) => b.createdTimestamp - a.createdTimestamp);
-    for (const message of messages.values()) {
-      const quote = convertMessageToQuote(message);
-      if (quote !== undefined) {
-        if (quotes.has(message.id)) {
-          if (!hitCachedMessage) {
-            console.log(`Hit cached message - ${message.id}`);
-          }
-          hitCachedMessage = true;
-        } else {
-          console.log(`Adding new quote - ${message.id}`);
-        }
-        quotes.set(message.id, quote);
-      }
-    }
-    if (!hitCachedMessage) {
-      const lastMessage = messages.last();
-      if (lastMessage === undefined) {
-        break;
-      }
-      // eslint-disable-next-line no-await-in-loop
-      messages = await quotesChannel.messages.fetch({
-        limit: 100,
-        before: lastMessage.id,
-      });
-    }
-  }
-  return;
-}
+const hour = 60 * 60_000;
+const cachePath =
+  process.env.CROBOT_QUOTE_CACHE_PATH ?? "data/quotes-cache.json";
 
 export async function attachQuotesServer(app: Express) {
-  refreshQuotes().catch(error => console.warn(`Failed to refresh quotes: ${error}`));
-  app.get("/quotes", (_, response) => {
-    refreshQuotes().then(() => {
-      response.set("Content-Type", "application/json");
-      response.send(
-        JSON.stringify({
-          quotes: [...quotes.entries()]
-            .map(([messageId, quote]) => ({ messageId, ...quote }))
-            .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime()),
-        }),
+  let cache: QuoteCache | undefined;
+  try {
+    const saved: QuoteCache = JSON.parse(await readFile(cachePath, "utf8"));
+    if (
+      !Array.isArray(saved.quotes) ||
+      (saved.newestMessageId !== undefined &&
+        !/^\d+$/.test(saved.newestMessageId))
+    ) {
+      throw new Error("Invalid quote cache");
+    }
+    cache = saved;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn(
+        "Could not load quote cache; will rebuild at next hourly refresh",
+        error,
       );
-    });
+    }
+  }
+
+  async function refresh() {
+    try {
+      const channel =
+        globalThis.cssaGuild.channels.cache.get(quoteChannelId) ??
+        (await globalThis.cssaGuild.channels.fetch(quoteChannelId));
+      if (!channel?.isTextBased())
+        throw new Error("Quotes channel unavailable");
+
+      const updated = await refreshQuoteCache(
+        cache ?? { quotes: [] },
+        async (before) => {
+          const messages = await channel.messages.fetch({
+            limit: pageSize,
+            before,
+          });
+          return [...messages.values()].map((message) => {
+            const quote = convertMessageToQuote(message);
+            const record: QuoteRecord | undefined = quote
+              ? {
+                  messageId: message.id,
+                  message: quote.message,
+                  quotee:
+                    typeof quote.quotee === "string" ? quote.quotee : undefined,
+                  timestamp: quote.timestamp.toISOString(),
+                }
+              : undefined;
+            return { id: message.id, quote: record };
+          });
+        },
+        () => delay(60_000),
+      );
+
+      // Only publish the checkpoint after the scan completes. Persist atomically.
+      cache = updated;
+      await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 });
+      const temporary = cachePath + ".tmp";
+      await writeFile(temporary, JSON.stringify(updated), { mode: 0o600 });
+      await rename(temporary, cachePath);
+    } catch (error) {
+      console.warn("Quote refresh failed; retrying next hour", error);
+    } finally {
+      // No overlapping scans, including when the initial history takes >1 hour.
+      setTimeout(() => {
+        void refresh();
+      }, hour).unref();
+    }
+  }
+
+  app.get("/quotes", (_, response) => {
+    response.set("Cache-Control", "no-store");
+    if (!cache) {
+      response.set("Retry-After", "3600");
+      response.status(503).json({ error: "Quote cache warming up" });
+      return;
+    }
+    response.json({ quotes: cache.quotes });
   });
+
+  // The caller starts this timer only once normal bot initialization is done.
+  return () => {
+    setTimeout(() => {
+      void refresh();
+    }, hour).unref();
+  };
 }
